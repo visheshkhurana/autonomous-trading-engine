@@ -890,6 +890,12 @@ class _ClassRunner:
         # every open position is protected again.
         self._entry_halt_latched = False
         self._ledger_mismatch: Optional[dict[str, Any]] = None
+        # One gate per event loop. A second tick for this class waits,
+        # including while venue I/O is in a worker, so the same symbol is
+        # never evaluated twice at once. Recreated when a new loop runs the
+        # runner (tests call asyncio.run per tick).
+        self._tick_gate_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._tick_gate_lock: Optional[asyncio.Lock] = None
 
     # -- plumbing -------------------------------------------------------
 
@@ -1169,6 +1175,23 @@ class _ClassRunner:
                 pass
 
     async def tick(self) -> None:
+        """One pass for this class.
+
+        Venue fetches and the mandate snapshot run off this loop, but the
+        next tick does not start until this one returns. Two ticks for the
+        same symbol cannot overlap.
+        """
+        async with self._tick_gate():
+            await self._tick_inner()
+
+    def _tick_gate(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._tick_gate_loop is not loop or self._tick_gate_lock is None:
+            self._tick_gate_loop = loop
+            self._tick_gate_lock = asyncio.Lock()
+        return self._tick_gate_lock
+
+    async def _tick_inner(self) -> None:
         now = self.engine.now()
         # Age is read BEFORE this tick's stamp. A loop that was wedged comes
         # back, refuses new entries for this pass, and only then looks alive.
@@ -1271,8 +1294,17 @@ class _ClassRunner:
         # The cost of this order is that a provider which raises produces no
         # TICK event. That is the honest report: the tick did not happen.
         try:
-            extra = dict(self.wiring.extra_provider(self.asset_class, now)
-                         if self.wiring.extra_provider is not None else {})
+            if self.wiring.extra_provider is None:
+                extra = {}
+            else:
+                # This callback is where the runner refreshes quotes, asks
+                # the feed for bars, and reads the mandate snapshot. All
+                # three block (ccxt, and SQLite). They used to run inline,
+                # so a slow OKX round trip or a backup stalled /health.
+                # Awaiting the worker keeps this tick's book ahead of the
+                # next tick.
+                extra = dict(await _offload(
+                    self.wiring.extra_provider, self.asset_class, now))
         except Exception as exc:
             self._error("extra_provider",
                         "market data provider raised; no strategy can be "
@@ -1345,7 +1377,7 @@ class _ClassRunner:
         else:
             entry_block = None
 
-        proposals = self._collect(ctx, entry_block)
+        proposals = await self._collect(ctx, entry_block)
         if session_flatten or operator_flatten:
             source = (IntentSource.SQUARE_OFF if session_flatten
                       else IntentSource.OPERATOR)
@@ -1371,8 +1403,8 @@ class _ClassRunner:
             assert control.flatten_request_id is not None   # implied by flatten_pending
             await _offload(self.ack_flatten, control.flatten_request_id)
 
-    def _collect(self, ctx: MarketContext,
-                 entry_block: Optional[str]) -> list[tuple[Intent, IntentSource]]:
+    async def _collect(self, ctx: MarketContext,
+                       entry_block: Optional[str]) -> list[tuple[Intent, IntentSource]]:
         """Strategy proposals for this tick.
 
         `entry_block` is None when entries are open, otherwise the operator-
@@ -1385,7 +1417,10 @@ class _ClassRunner:
             if strategy.id in self.disabled:
                 continue
             try:
-                proposed = strategy.propose(ctx)
+                # PersistingMandate writes the mandate ledger inside propose.
+                # That SQLite call stays off this loop; the await keeps the
+                # card recorded before the tick returns.
+                proposed = await _offload(strategy.propose, ctx)
                 intents = list(proposed)
             except Exception as exc:
                 self.disable_strategy(strategy.id, exc, ctx.positions)
@@ -1562,9 +1597,10 @@ class _ClassRunner:
         return (self.asset_class is AssetClass.CRYPTO
                 and key_freeze_active(self.engine.safety_env))
 
-    def _ledger_position(self, symbol: str, strategy_id: str) -> Optional[Position]:
+    async def _ledger_position(self, symbol: str, strategy_id: str) -> Optional[Position]:
         try:
-            rows = self.engine.store.positions(self.mode, self.asset_class)
+            rows = await _offload(
+                self.engine.store.positions, self.mode, self.asset_class)
         except Exception:
             return None
         for position in rows:
@@ -1692,7 +1728,7 @@ class _ClassRunner:
                     if await self._enforce_stop_reserve_cap(position, ctx):
                         failed = True
                         continue
-                    refreshed = self._ledger_position(
+                    refreshed = await self._ledger_position(
                         position.instrument.symbol, position.strategy_id)
                     if refreshed is None or refreshed.qty <= 0:
                         continue
@@ -1813,7 +1849,7 @@ class _ClassRunner:
 
     async def _store_reserve_check(self, position: Position,
                                    detail: Mapping[str, Any]) -> None:
-        held = self._ledger_position(position.instrument.symbol, position.strategy_id)
+        held = await self._ledger_position(position.instrument.symbol, position.strategy_id)
         if held is None:
             return
         status = held.stop_status or ("open" if held.stop_txid else "checked")
@@ -1899,13 +1935,13 @@ class _ClassRunner:
         except Exception as exc:
             self._error("native_stop",
                         "cancelled stop txid could not be cleared", exc)
-        fresh = self._ledger_position(
+        fresh = await self._ledger_position(
             position.instrument.symbol, position.strategy_id) or position
         result = await self._submit_stop(
             fresh, position.stop_price, write=True, qty=target, fast=False)
         if result is None or not result.ok:
             detail["action"] = "halt"
-            current = self._ledger_position(
+            current = await self._ledger_position(
                 fresh.instrument.symbol, fresh.strategy_id) or fresh
             await self._store_reserve_check(current, detail)
             if not await self._replacement_cleared(current, result):
@@ -1923,7 +1959,7 @@ class _ClassRunner:
             return True
         detail["action"] = "clipped"
         detail["txid"] = result.txid
-        held = self._ledger_position(
+        held = await self._ledger_position(
             fresh.instrument.symbol, fresh.strategy_id) or fresh
         await self._store_reserve_check(held, detail)
         return False
@@ -2188,7 +2224,7 @@ class _ClassRunner:
         await self._apply_external_fill(
             position, fill,
             reason="fee-in-base write-off; ledger synced to the stop qty")
-        synced = self._ledger_position(position.instrument.symbol, position.strategy_id)
+        synced = await self._ledger_position(position.instrument.symbol, position.strategy_id)
         if synced is None or abs(synced.qty) != target:
             # apply() nets exactly; a miss means the write did not land.
             self._error("native_stop",
@@ -2265,8 +2301,8 @@ class _ClassRunner:
         """
         if positions is None:
             try:
-                positions = tuple(self.engine.store.positions(
-                    self.mode, self.asset_class))
+                positions = tuple(await _offload(
+                    self.engine.store.positions, self.mode, self.asset_class))
             except Exception as exc:
                 self._error("native_stop",
                             "could not read positions to verify resting stops",
@@ -2345,7 +2381,8 @@ class _ClassRunner:
         txids: list[str] = [txid for txid in extra_txids if txid]
         instrument: Optional[Instrument] = None
         try:
-            rows = tuple(self.engine.store.positions(self.mode, self.asset_class))
+            rows = tuple(await _offload(
+                self.engine.store.positions, self.mode, self.asset_class))
         except Exception:
             return True
         for row in rows:
@@ -2640,7 +2677,7 @@ class _ClassRunner:
             return
         if self._orders_frozen():
             return
-        position = self._ledger_position(intent.instrument.symbol, intent.strategy_id)
+        position = await self._ledger_position(intent.instrument.symbol, intent.strategy_id)
         if position is None or position.qty <= 0:
             return
         price = intent.stop_price or self._protective_price(position, ctx)
@@ -2723,7 +2760,7 @@ class _ClassRunner:
             return True
         if not _reduces(intent, ctx.positions):
             return True
-        position = self._ledger_position(intent.instrument.symbol, intent.strategy_id)
+        position = await self._ledger_position(intent.instrument.symbol, intent.strategy_id)
         if position is None or not position.stop_txid:
             held = next((p for p in ctx.positions
                          if p.instrument.symbol == intent.instrument.symbol

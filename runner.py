@@ -64,6 +64,7 @@ from api import server as api_mod
 from core.gate import ClassLimits, GateConfig, OrderGate
 from core.profiles import IST
 from core.risk import DEFAULT_LIMITS, RiskCircuit
+import core.db_backup as db_backup
 import core.safety as safety_mod
 from core.store import SQLiteGateStateStore, SQLitePositionStore
 from core.types import AssetClass, Fill, Instrument, Mode, Side
@@ -1518,6 +1519,8 @@ class TraderStack:
     feed_report: tuple[FeedReport, ...] = ()
     mandate_ledger: Optional[MandateLedger] = None
     _bridge: Optional[asyncio.Task[None]] = None
+    _backup_task: Optional[asyncio.Task[None]] = None
+    _backup_stop: Optional[asyncio.Event] = None
 
     def feed_report_text(self) -> str:
         """The per-class data report, the counterpart to the engine's arm
@@ -1532,9 +1535,24 @@ class TraderStack:
         self._bridge = asyncio.create_task(
             _bridge_events(self.engine, self.api_bus, self.registry),
             name="trader-event-bridge")
+        self._backup_stop = asyncio.Event()
+        if _backup_enabled(self.config.db_path):
+            # Hourly, off the loop. The first copy waits out the interval so
+            # boot and Fly's grace period are not also a backup.
+            self._backup_task = asyncio.create_task(
+                _db_backup_loop(self.config.db_path, self._backup_stop),
+                name="trader-db-backup")
         await self.engine.start()
 
     async def stop(self) -> None:
+        if self._backup_stop is not None:
+            self._backup_stop.set()
+        task = self._backup_task
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                await asyncio.wait_for(task, timeout=2.0)
+            self._backup_task = None
         await self.engine.stop()
         if self._bridge is not None:
             self._bridge.cancel()
@@ -1925,6 +1943,64 @@ async def _bridge_events(engine: Engine, api_bus: api_mod.EventBus,
         raise
     finally:
         engine.events.unsubscribe(subscription)
+
+
+def _backup_enabled(db_path: str) -> bool:
+    """On in production. Off for ``:memory:`` and under pytest.
+
+    A unit test that builds a stack must not start an hourly copy of a
+    throwaway file. ``TRADER_DB_BACKUP=0`` turns it off without touching
+    arming flags.
+    """
+    if not db_path or db_path == ":memory:":
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    flag = os.environ.get("TRADER_DB_BACKUP", "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
+
+
+def _backup_interval_s() -> float:
+    raw = os.environ.get("TRADER_DB_BACKUP_INTERVAL_S", "").strip()
+    if not raw:
+        return db_backup.BACKUP_INTERVAL_S
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"TRADER_DB_BACKUP_INTERVAL_S={raw!r} is not a number") from exc
+    if value <= 0:
+        raise RuntimeError(
+            f"TRADER_DB_BACKUP_INTERVAL_S must be > 0, got {value}")
+    return value
+
+
+async def _db_backup_loop(db_path: str, stop: asyncio.Event) -> None:
+    """Hourly paged backup. The copy and the integrity check are threads.
+
+    The loop task only waits. It does not call sqlite on the event loop,
+    which is what made ``/health`` miss its timeout during the old backup.
+    """
+    interval = _backup_interval_s()
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+            return
+        except asyncio.TimeoutError:
+            pass
+        try:
+            result = await asyncio.to_thread(db_backup.run_backup_cycle, db_path)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("db backup cycle failed")
+            continue
+        if result.status == "ok":
+            LOG.info("db backup %s integrity=%s steps=%s removed=%s",
+                     result.path, result.integrity, result.steps,
+                     len(result.deleted))
+        else:
+            LOG.error("db backup %s: %s", result.status, result.detail)
 
 
 def _update_registry(registry: api_mod.StrategyRegistry,

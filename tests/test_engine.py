@@ -267,7 +267,8 @@ def build(*, asset_class: AssetClass = AssetClass.CRYPTO,
           gate: Optional[Any] = None,
           config: Optional[EngineConfig] = None,
           limits: Optional[ClassLimits] = None,
-          extra_provider: Optional[Callable[..., Any]] = None) -> Harness:
+          extra_provider: Optional[Callable[..., Any]] = None,
+          tick_interval_s: float = 0.01) -> Harness:
     if clock_at is None:
         clock_at = CRYPTO_NOON if asset_class is AssetClass.CRYPTO else EQ_MIDDAY
     clock = FakeClock(clock_at)
@@ -301,7 +302,7 @@ def build(*, asset_class: AssetClass = AssetClass.CRYPTO,
     wiring = ClassWiring(
         asset_class=asset_class, paper_adapter=adapter, risk=circuit,
         strategies=tuple(strategies), instruments=tuple(instruments),
-        live_adapter=live_adapter, tick_interval_s=0.01,
+        live_adapter=live_adapter, tick_interval_s=tick_interval_s,
         extra_provider=extra_provider,
     )
     eng = Engine(wirings=[wiring], store=store, gate=gate,

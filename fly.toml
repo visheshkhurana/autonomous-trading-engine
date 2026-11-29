@@ -1,0 +1,40 @@
+# OKX Fly app `kite-trader` only. Do not use this file for kite-trader-kraken.
+#
+# main did not contain a fly.toml. The live machine config was not read and
+# is not changed here. Secrets (ENGINE_API_TOKEN, OKX_*) stay in Fly, not
+# in this file. CRYPTO_LIVE and TRADER_MODE are not set: paper until the
+# owner arms the book.
+#
+# Fly's [checks] table has no max_retries field. The documented keys are
+# type, port, interval, timeout, grace_period, method, path, headers, and
+# processes (https://fly.io/docs/reference/configuration/, the checks
+# section). max_retries is omitted so a later deploy does not send an
+# unknown key. grace_period stays 1m, the value the live check already used.
+# timeout is 20s (was 10s). The probe stays GET /health, not /ready.
+
+app = "kite-trader"
+
+[env]
+  TRADER_DB = "/data/trader.db"
+  TRADER_CLASSES = "crypto"
+  TRADER_FEED = "okx"
+  TRADER_API_HOST = "0.0.0.0"
+  TRADER_API_PORT = "8080"
+  # ENGINE_API_TOKEN is a Fly secret.
+
+[checks]
+  [checks.health]
+    type = "http"
+    port = 8080
+    method = "GET"
+    path = "/health"
+    interval = "30s"
+    timeout = "20s"
+    grace_period = "1m"
+
+# Live volume source was not in this checkout. Destination is the directory
+# TRADER_DB already uses. Confirm `source` against the existing kite-trader
+# volume before any deploy.
+[[mounts]]
+  source = "kite_trader_data"
+  destination = "/data"

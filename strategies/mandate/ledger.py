@@ -10,6 +10,7 @@ import datetime as dt
 import json
 import logging
 import sqlite3
+import threading
 from decimal import Decimal
 from pathlib import Path
 from typing import Iterable
@@ -42,15 +43,25 @@ class MandateLedger:
     def __init__(self, path: str) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._path = path
-        self._cx = sqlite3.connect(path)
+        # The snapshot runs on the tick's worker thread; record() may run on
+        # another. One connection, serialized, same pattern as the position
+        # store. check_same_thread stays off so that worker can use it.
+        self._lock = threading.RLock()
+        self._cx = sqlite3.connect(path, check_same_thread=False)
         self._cx.row_factory = sqlite3.Row
+        self._cx.execute("PRAGMA busy_timeout=5000")
         self._cx.executescript(_SCHEMA)
         self._cx.commit()
 
     def close(self) -> None:
-        self._cx.close()
+        with self._lock:
+            self._cx.close()
 
     def record(self, tick: MandateTick) -> None:
+        with self._lock:
+            self._record(tick)
+
+    def _record(self, tick: MandateTick) -> None:
         now = None
         for card in tick.cards:
             payload = _card_json(card)
@@ -78,6 +89,25 @@ class MandateLedger:
         self._cx.commit()
 
     def snapshot(
+        self,
+        now: dt.datetime,
+        *,
+        mode: Mode,
+        positions: Iterable[Position],
+        quotes: dict[str, Decimal],
+        realized_lifetime: Decimal,
+        realized_today: Decimal,
+        paper_derivatives: bool,
+    ) -> MandateState:
+        with self._lock:
+            return self._snapshot(
+                now, mode=mode, positions=positions, quotes=quotes,
+                realized_lifetime=realized_lifetime,
+                realized_today=realized_today,
+                paper_derivatives=paper_derivatives,
+            )
+
+    def _snapshot(
         self,
         now: dt.datetime,
         *,
@@ -124,10 +154,11 @@ class MandateLedger:
         )
 
     def _open_risk(self) -> Decimal:
-        rows = self._cx.execute(
-            "SELECT payload FROM mandate_cards WHERE tag='entry' "
-            "AND verdict='EXECUTE' ORDER BY id DESC LIMIT 8"
-        ).fetchall()
+        with self._lock:
+            rows = self._cx.execute(
+                "SELECT payload FROM mandate_cards WHERE tag='entry' "
+                "AND verdict='EXECUTE' ORDER BY id DESC LIMIT 8"
+            ).fetchall()
         # Conservative: last execute card's maximum_loss if we still have
         # a position; runner snapshot also sees open_symbols.
         total = Decimal("0")
@@ -139,11 +170,12 @@ class MandateLedger:
 
     def _trades_since(self, since: dt.datetime) -> int:
         stamp = since.astimezone(UTC).isoformat()
-        row = self._cx.execute(
-            "SELECT COUNT(*) AS n FROM mandate_cards "
-            "WHERE tag='entry' AND verdict='EXECUTE' AND at_utc>=?",
-            (stamp,),
-        ).fetchone()
+        with self._lock:
+            row = self._cx.execute(
+                "SELECT COUNT(*) AS n FROM mandate_cards "
+                "WHERE tag='entry' AND verdict='EXECUTE' AND at_utc>=?",
+                (stamp,),
+            ).fetchone()
         return int(row["n"]) if row else 0
 
     def _bump(self, key: str, n: int) -> None:
@@ -151,20 +183,22 @@ class MandateLedger:
         self._set(key, str(cur + n))
 
     def _get(self, key: str, default: str) -> str:
-        row = self._cx.execute(
-            "SELECT v FROM mandate_meta WHERE k=?", (key,)
-        ).fetchone()
+        with self._lock:
+            row = self._cx.execute(
+                "SELECT v FROM mandate_meta WHERE k=?", (key,)
+            ).fetchone()
         return str(row["v"]) if row else default
 
     def _get_dec(self, key: str, default: Decimal) -> Decimal:
         return Decimal(self._get(key, str(default)))
 
     def _set(self, key: str, value: str) -> None:
-        self._cx.execute(
-            "INSERT INTO mandate_meta (k, v) VALUES (?, ?) "
-            "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-            (key, value),
-        )
+        with self._lock:
+            self._cx.execute(
+                "INSERT INTO mandate_meta (k, v) VALUES (?, ?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (key, value),
+            )
 
 
 def _card_json(card: DecisionCard) -> str:

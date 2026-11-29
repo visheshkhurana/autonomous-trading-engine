@@ -122,6 +122,10 @@ class InMemoryQuoteSource:
     """
 
     def __init__(self, prices: Optional[dict[str, Decimal | int | str]] = None) -> None:
+        # The tick path writes marks from a worker thread. Readers (the next
+        # part of the tick, and the API) run on the event-loop thread. The
+        # lock covers the dict; each Quote is replaced whole.
+        self._lock = threading.Lock()
         self._quotes: dict[str, Quote] = {}
         for symbol, price in (prices or {}).items():
             self.set(symbol, price)
@@ -131,18 +135,22 @@ class InMemoryQuoteSource:
             as_of: Optional[dt.datetime] = None, live: bool = True) -> None:
         px = _money(price, f"quote price for {symbol}")
         dp = None if depth is None else _money(depth, f"quote depth for {symbol}")
-        self._quotes[symbol] = Quote(price=px, depth=dp, as_of=as_of, live=live)
+        with self._lock:
+            self._quotes[symbol] = Quote(price=px, depth=dp, as_of=as_of, live=live)
 
     def remove(self, symbol: str) -> None:
         """Raises if the symbol was never there — a silent no-op would let a
         test believe it had removed a quote it had misspelled."""
-        del self._quotes[symbol]
+        with self._lock:
+            del self._quotes[symbol]
 
     def quote(self, instrument: Instrument) -> Optional[Quote]:
-        return self._quotes.get(instrument.symbol)
+        with self._lock:
+            return self._quotes.get(instrument.symbol)
 
     def __len__(self) -> int:
-        return len(self._quotes)
+        with self._lock:
+            return len(self._quotes)
 
 
 # ---------------------------------------------------------------------------
